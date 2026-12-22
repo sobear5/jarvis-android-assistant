@@ -10,13 +10,20 @@ import com.gravityassist.app.data.AssistantBackendMode
 import com.gravityassist.app.data.AssistantSettings
 import com.gravityassist.app.data.ChatMessage
 import com.gravityassist.app.data.MessageRole
+import com.gravityassist.app.memory.JarvisPrompt
+import com.gravityassist.app.memory.LogRole
+import com.gravityassist.app.memory.MemoryStore
 import com.gravityassist.app.tools.PhoneToolExecutor
 import com.gravityassist.app.voice.VoiceController
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
 
 data class AssistantUiState(
     val messages: List<ChatMessage> = emptyList(),
@@ -36,10 +43,13 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     private val settingsStore = (application as GravityAssistApp).settingsStore
     val settings: StateFlow<AssistantSettings> = settingsStore.settings
 
+    val memory: MemoryStore = (application as GravityAssistApp).memory
+    private val toolExecutor = PhoneToolExecutor(application.applicationContext, memory)
     private val orchestrator = AssistantOrchestrator(
         client = GeminiInteractionsClient(),
-        toolExecutor = PhoneToolExecutor(application.applicationContext)
+        toolExecutor = toolExecutor
     )
+    private var sessionId = UUID.randomUUID().toString()
 
     private val _uiState = MutableStateFlow(AssistantUiState())
     val uiState: StateFlow<AssistantUiState> = _uiState.asStateFlow()
@@ -92,6 +102,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     fun startNewChat() {
         voiceController.stopSpeaking()
         orchestrator.resetSession()
+        sessionId = UUID.randomUUID().toString()
         _uiState.update {
             it.copy(
                 messages = emptyList(),
@@ -148,15 +159,37 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
 
+        toolExecutor.riskGate.onUserSpoke()
+
         viewModelScope.launch {
             try {
+                val systemPrompt = withContext(Dispatchers.IO) {
+                    // This chat is already in the conversation itself, so only earlier ones are added here.
+                    val earlier = memory.recentLog(RECENT_LOG_ENTRIES).filter { it.sessionId != sessionId }
+                    if (currentSettings.saveHistory) memory.log(sessionId, LogRole.USER, trimmed)
+                    JarvisPrompt.build(
+                        isLive = false,
+                        customInstructions = currentSettings.customInstructions,
+                        facts = memory.facts(),
+                        aliases = memory.aliases(),
+                        recentLog = earlier
+                    )
+                }
                 val turn = orchestrator.handleUserPrompt(
                     prompt = trimmed,
                     settings = currentSettings,
+                    systemPrompt = systemPrompt,
                     onStatusUpdate = { status ->
                         _uiState.update { it.copy(statusText = status) }
                     }
                 )
+                toolExecutor.riskGate.onJarvisFinishedSpeaking()
+                if (currentSettings.saveHistory) {
+                    withContext(Dispatchers.IO) {
+                        turn.toolBadges.filter { it.success }.forEach { memory.log(sessionId, LogRole.ACTION, it.summary) }
+                        memory.log(sessionId, LogRole.JARVIS, turn.replyText)
+                    }
+                }
                 _uiState.update {
                     it.copy(
                         messages = it.messages + ChatMessage(
@@ -171,6 +204,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 if (currentSettings.autoSpeakResponses) {
                     voiceController.speak(turn.replyText)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 val message = e.message ?: "Something went wrong calling Gemini."
                 _uiState.update {
@@ -190,5 +225,9 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     override fun onCleared() {
         voiceController.release()
         super.onCleared()
+    }
+
+    private companion object {
+        const val RECENT_LOG_ENTRIES = 40
     }
 }

@@ -8,10 +8,10 @@ import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
@@ -63,8 +63,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.gravityassist.app.GravityAssistApp
 import com.gravityassist.app.MainActivity
 import com.gravityassist.app.live.LiveConnectionState
+import com.gravityassist.app.live.LiveSessionController
 import com.gravityassist.app.live.ScreenCaptureService
 import com.gravityassist.app.ui.theme.CoralError
 import com.gravityassist.app.ui.theme.CosmicViolet
@@ -75,6 +78,7 @@ import com.gravityassist.app.ui.theme.SurfaceCard
 import com.gravityassist.app.ui.theme.SurfaceElevated
 import com.gravityassist.app.ui.theme.TextMuted
 import com.gravityassist.app.ui.theme.TextPrimary
+import kotlinx.coroutines.launch
 
 /**
  * Translucent floating Assistant Overlay launched when the user long-holds the power button
@@ -83,7 +87,7 @@ import com.gravityassist.app.ui.theme.TextPrimary
  */
 class AssistantOverlayActivity : ComponentActivity() {
 
-    private val viewModel: LiveAssistantViewModel by viewModels()
+    private val session: LiveSessionController by lazy { (application as GravityAssistApp).liveSession }
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -109,11 +113,12 @@ class AssistantOverlayActivity : ComponentActivity() {
 
         setContent {
             GravityAssistTheme {
+                BackHandler(onBack = ::minimizeOrEnd)
                 AssistantOverlaySheet(
-                    viewModel = viewModel,
+                    session = session,
                     onToggleLiveScreen = { toggleLiveScreenShare() },
                     onOpenFullApp = {
-                        viewModel.stopLiveSession()
+                        session.stop()
                         startActivity(
                             Intent(this, MainActivity::class.java).apply {
                                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -121,15 +126,39 @@ class AssistantOverlayActivity : ComponentActivity() {
                         )
                         finish()
                     },
-                    onDismiss = {
-                        viewModel.stopLiveSession()
+                    onMinimize = ::minimizeOrEnd,
+                    onEnd = {
+                        session.stop()
                         finish()
                     }
                 )
             }
         }
 
+        lifecycleScope.launch { session.closeSheet.collect { finish() } }
         ensureMicAndStart()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        session.setSheetVisible(true)
+    }
+
+    override fun onPause() {
+        // onStop can arrive seconds after finish(), and Jarvis is waiting to use the app underneath.
+        if (isFinishing) session.setSheetVisible(false)
+        super.onPause()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) session.setSheetVisible(false)
+        super.onStop()
+    }
+
+    /** Shrinks to the bubble when there is one, so tapping outside no longer cuts Jarvis off. */
+    private fun minimizeOrEnd() {
+        if (!session.canMinimize()) session.stop()
+        finish()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -152,10 +181,11 @@ class AssistantOverlayActivity : ComponentActivity() {
 
     private fun startLiveAndOptionalScreenShare() {
         val initialUtterance = intent?.getStringExtra(EXTRA_INITIAL_UTTERANCE)
-        viewModel.startLiveSession(initialUtterance = initialUtterance)
+        intent?.removeExtra(EXTRA_INITIAL_UTTERANCE) // Don't repeat the request if the screen rotates.
+        session.start(initialUtterance)
         // If user enabled continuous live screen share AND we aren't streaming yet, prompt MediaProjection
-        val shouldPromptLiveScreen = viewModel.settings.value.autoStartLiveScreenShare &&
-            !viewModel.uiState.value.isLiveScreenStreaming &&
+        val shouldPromptLiveScreen = session.settings.value.autoStartLiveScreenShare &&
+            !session.uiState.value.isLiveScreenStreaming &&
             intent?.getBooleanExtra(EXTRA_PROMPT_LIVE_SCREEN, false) == true
         if (shouldPromptLiveScreen) {
             requestScreenCapture()
@@ -163,7 +193,7 @@ class AssistantOverlayActivity : ComponentActivity() {
     }
 
     private fun toggleLiveScreenShare() {
-        if (viewModel.uiState.value.isLiveScreenStreaming) {
+        if (session.uiState.value.isLiveScreenStreaming) {
             ScreenCaptureService.stop(this)
         } else {
             requestScreenCapture()
@@ -184,13 +214,14 @@ class AssistantOverlayActivity : ComponentActivity() {
 
 @Composable
 private fun AssistantOverlaySheet(
-    viewModel: LiveAssistantViewModel,
+    session: LiveSessionController,
     onToggleLiveScreen: () -> Unit,
     onOpenFullApp: () -> Unit,
-    onDismiss: () -> Unit
+    onMinimize: () -> Unit,
+    onEnd: () -> Unit
 ) {
-    val uiState by viewModel.uiState.collectAsState()
-    val settings by viewModel.settings.collectAsState()
+    val uiState by session.uiState.collectAsState()
+    val settings by session.settings.collectAsState()
 
     Box(
         modifier = Modifier
@@ -199,7 +230,7 @@ private fun AssistantOverlaySheet(
             .clickable(
                 indication = null,
                 interactionSource = remember { MutableInteractionSource() },
-                onClick = onDismiss
+                onClick = onMinimize
             ),
         contentAlignment = Alignment.BottomCenter
     ) {
@@ -443,7 +474,7 @@ private fun AssistantOverlaySheet(
                         label = if (uiState.isMuted) "Unmute" else "Mute",
                         tint = if (uiState.isMuted) CoralError else TextPrimary,
                         bg = if (uiState.isMuted) CoralError.copy(alpha = 0.2f) else SurfaceElevated,
-                        onClick = { viewModel.toggleMute() }
+                        onClick = { session.toggleMute() }
                     )
 
                     OverlayActionButton(
@@ -471,7 +502,7 @@ private fun AssistantOverlaySheet(
                         label = "End",
                         tint = Color.White,
                         bg = CoralError.copy(alpha = 0.85f),
-                        onClick = onDismiss
+                        onClick = onEnd
                     )
                 }
             }

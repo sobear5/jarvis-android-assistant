@@ -22,22 +22,28 @@ This document summarizes the design goals, decisions, constraints, and current s
   - Android restricts screen-off hardware DSP hotword detection (`AlwaysOnHotwordDetector`) exclusively to privileged OEM/system apps.
   - As a working user-app solution, `JarvisWakeWordService` runs a `microphone` foreground service listening while the phone is awake/unlocked, pauses cleanly when a Live session starts to avoid mic conflicts, and passes any command spoken after `"Jarvis"` straight into Gemini 4 Live.
 - **Full UI Touch Automation**:
-  - `JarvisAccessibilityService` (`canPerformGestures="true"`, `canRetrieveWindowContent="true"`) powers 5 tools: `read_screen_ui`, `tap_screen` (by visible text/description or `(x, y)`), `type_into_screen`, `scroll_screen`, and `press_system_action`.
+  - `JarvisAccessibilityService` (`canPerformGestures="true"`, `canRetrieveWindowContent="true"`) powers `read_screen_ui`, `look_at_screen`, `tap_screen`, `type_into_screen`, `scroll_screen`, and `press_system_action`.
+  - `screen/ScreenController.kt` runs them as look, act, check: elements are numbered, every action waits for the app to settle and returns the new screen. Coordinates are 0-1000, never pixels, so they match any screenshot size.
+  - Jarvis must never be in front of the app it controls. `AssistantOverlayActivity` has its own task and closes itself before a screen action; `LiveBubble` (an accessibility overlay that takes no focus) replaces it.
+  - `screen/RiskGate.kt` blocks Send / Buy / Delete style taps until Jarvis has asked and the user has replied. Setting `user_confirmed` alone is not enough.
+- **Live session ownership**: `LiveSessionController` (app-wide) owns the conversation, and `LiveSessionService` (microphone foreground service) keeps it alive over other apps. The overlay and bubble are only views.
+- **Live tools are `BLOCKING`**: `gemini-4-live` defaults to `NON_BLOCKING`, which lets the model continue before a tap has finished. `BLOCKING` is only allowed while `thinking_level` is unset.
+- **Memory**: `memory/MemoryStore.kt` (SQLite) holds the log, facts and aliases. `ContactResolver.kt` turns "mom" into "Mother". `JarvisPrompt.kt` builds the shared instructions for live and chat.
 
 ## 3. Current Status (Verified)
-- **22 total phone tools** defined in `ai/PhoneToolDefinitions.kt` and executed in `tools/PhoneToolExecutor.kt`.
+- **28 total phone tools** defined in `ai/PhoneToolDefinitions.kt` and executed in `tools/PhoneToolExecutor.kt`.
 - **Audio crash fixed**: Replaced fragile background `SpeechRecognizer` calls with main-looper guarded `VoiceController` (text chat) and full-duplex `AudioRecord` (`VOICE_COMMUNICATION` + hardware `AcousticEchoCanceler`) / `AudioTrack` in `LiveAudioEngine`.
-- **Build & tests**: `gradle testDebugUnitTest assembleDebug` passes cleanly (7/7 unit tests in `GeminiProtocolTest.kt`; compiles to `app/build/outputs/apk/debug/app-debug.apk`).
+- **Build & tests**: `gradle testDebugUnitTest assembleDebug` passes cleanly (27 unit tests; screen control itself still needs checking on a real phone; compiles to `app/build/outputs/apk/debug/app-debug.apk`).
 
 ## 4. Key Files to Start Reading
 - `app/src/main/AndroidManifest.xml` — Permissions, `AssistantOverlayActivity`, `VoiceInteractionService`, `ScreenCaptureService`, `JarvisWakeWordService`, `JarvisAccessibilityService`.
-- `app/src/main/java/com/gravityassist/app/ai/` — `PhoneToolDefinitions.kt` (all 22 tool schemas), `GeminiInteractionsClient.kt`, `AssistantOrchestrator.kt`.
-- `app/src/main/java/com/gravityassist/app/live/` — `GeminiLiveClient.kt`, `LiveAudioEngine.kt`, `ScreenCaptureService.kt`, `AssistScreenBridge.kt`.
+- `app/src/main/java/com/gravityassist/app/ai/` — `PhoneToolDefinitions.kt` (all 28 tool schemas), `GeminiInteractionsClient.kt`, `AssistantOrchestrator.kt`.
+- `app/src/main/java/com/gravityassist/app/live/` — `GeminiLiveClient.kt`, `LiveSessionController.kt`, `LiveBubble.kt`, `LiveAudioEngine.kt`, `ScreenCaptureService.kt`, `AssistScreenBridge.kt`.
 - `app/src/main/java/com/gravityassist/app/tools/PhoneToolExecutor.kt` — Native Android intent & Accessibility tool execution.
 - `app/src/main/java/com/gravityassist/app/assistant/JarvisAccessibilityService.kt` — UI tree inspection, tap, type, scroll, and global actions.
-- `app/src/main/java/com/gravityassist/app/ui/` — `AssistantOverlayActivity.kt`, `LiveAssistantViewModel.kt`, `AssistantScreen.kt`, `SettingsSheet.kt`.
+- `app/src/main/java/com/gravityassist/app/ui/` — `AssistantOverlayActivity.kt`, `AssistantScreen.kt`, `MemorySheet.kt`, `SettingsSheet.kt`.
 
 ## 5. Natural Extension Points for Claude Integration
-- Add an Anthropic Claude client alongside `GeminiInteractionsClient` (reusing the exact same 22 tool schemas in `PhoneToolDefinitions` and `PhoneToolExecutor`), OR
+- Add an Anthropic Claude client alongside `GeminiInteractionsClient` (reusing the exact same 28 tool schemas in `PhoneToolDefinitions` and `PhoneToolExecutor`), OR
 - Expose Claude / external workflows via **Remote Streamable HTTP MCP Servers** already supported in `SettingsSheet` and `PhoneToolDefinitions`, OR
 - Use Gemini 4 Live as the real-time voice/screen frontend while delegating complex multi-step reasoning or coding tasks to a Claude tool/endpoint.

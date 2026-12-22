@@ -3,6 +3,7 @@ package com.gravityassist.app
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -26,6 +27,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val requestSetupPermissions = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {}
+
+    /** Asks once, up front. Contacts let Jarvis know who "mom" is; notifications carry the Stop button. */
+    private fun requestSetupPermissionsOnce() {
+        val prefs = getSharedPreferences("jarvis_setup", MODE_PRIVATE)
+        if (prefs.getBoolean("asked_permissions", false)) return
+        prefs.edit().putBoolean("asked_permissions", true).apply()
+        val wanted = buildList {
+            add(Manifest.permission.READ_CONTACTS)
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
+        }.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (wanted.isNotEmpty()) requestSetupPermissions.launch(wanted.toTypedArray())
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -39,6 +57,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        requestSetupPermissionsOnce()
         handleAssistLaunch(intent)
     }
 

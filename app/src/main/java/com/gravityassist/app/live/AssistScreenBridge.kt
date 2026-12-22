@@ -21,6 +21,8 @@ object AssistScreenBridge {
     @Volatile
     private var liveFrameListener: ((ByteArray) -> Unit)? = null
 
+    val hasLiveFrameListener: Boolean get() = liveFrameListener != null
+
     fun setInitialScreenshot(bitmap: Bitmap?) {
         _initialScreenshot.value = bitmap
     }

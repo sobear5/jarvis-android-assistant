@@ -83,5 +83,6 @@ data class AssistantSettings(
     val autoSpeakResponses: Boolean = true,
     val autoListenOnAssistLaunch: Boolean = true,
     val customInstructions: String = "",
+    val saveHistory: Boolean = true,
     val mcpServers: List<McpServerConfig> = emptyList()
 )

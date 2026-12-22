@@ -2,270 +2,334 @@ package com.gravityassist.app.assistant
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import androidx.annotation.RequiresApi
+import com.gravityassist.app.GravityAssistApp
+import com.gravityassist.app.live.LiveBubble
+import com.gravityassist.app.screen.ScreenElement
+import com.gravityassist.app.screen.ScreenText
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 /**
- * AccessibilityService giving Jarvis full UI automation capabilities:
- * reading on-screen UI elements, tapping buttons by text or coordinates,
- * typing into inputs, scrolling, and pressing system navigation keys.
+ * Jarvis's eyes and hands. Reads whichever app the user is in (never Jarvis's own windows),
+ * numbers what it finds, and taps, types and scrolls with real confirmation from Android.
  */
 class JarvisAccessibilityService : AccessibilityService() {
+
+    /** The screen as last read, with the live nodes behind each number. */
+    class Snapshot(val text: ScreenText, val nodes: Map<Int, AccessibilityNodeInfo>)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var bubble: LiveBubble? = null
+
+    @Volatile
+    private var lastChangeMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         _isEnabled.value = true
+        val session = (application as GravityAssistApp).liveSession
+        val newBubble = LiveBubble(this, session)
+        bubble = newBubble
+        scope.launch { session.showBubble.collect { show -> if (show) newBubble.show() else newBubble.hide() } }
+        scope.launch { session.uiState.collect { newBubble.render(it) } }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Active tree is queried on demand via rootInActiveWindow
+        if (event != null && event.packageName != packageName) {
+            lastChangeMs = SystemClock.uptimeMillis()
+        }
     }
 
     override fun onInterrupt() {}
 
     override fun onDestroy() {
-        if (instance === this) {
-            instance = null
-        }
+        if (instance === this) instance = null
         _isEnabled.value = false
+        scope.cancel()
+        bubble?.hide()
+        bubble = null
         super.onDestroy()
     }
 
-    fun readScreenElements(maxNodes: Int = 80): JSONObject {
-        val root = rootInActiveWindow ?: return JSONObject()
-            .put("ok", false)
-            .put("error", "No active window available to inspect.")
+    // Seeing
 
-        val elements = JSONArray()
-        val pkg = root.packageName?.toString().orEmpty()
-        collectInteractiveNodes(root, elements, maxNodes)
-
-        return JSONObject()
-            .put("ok", true)
-            .put("package", pkg)
-            .put("count", elements.length())
-            .put("elements", elements)
+    /** Reads the app in front, or null if only Jarvis (or nothing readable) is showing. */
+    fun capture(): Snapshot? {
+        val roots = targetRoots()
+        if (roots.isEmpty()) return null
+        val screen = screenBounds()
+        val elements = mutableListOf<ScreenElement>()
+        val nodes = mutableMapOf<Int, AccessibilityNodeInfo>()
+        roots.forEach { collect(it, screen, false, 0, elements, nodes) }
+        return Snapshot(
+            ScreenText(roots.first().packageName?.toString().orEmpty(), elements, elements.size >= MAX_ELEMENTS),
+            nodes
+        )
     }
 
-    fun tapByTextOrCoords(targetText: String?, x: Float?, y: Float?): Pair<Boolean, String> {
-        if (!targetText.isNullOrBlank()) {
-            val root = rootInActiveWindow
-            if (root != null) {
-                val node = findNodeByText(root, targetText.trim())
-                if (node != null) {
-                    // Try semantic accessibility click first (walks up to clickable parent)
-                    var clickable: AccessibilityNodeInfo? = node
-                    while (clickable != null && !clickable.isClickable) {
-                        clickable = clickable.parent
-                    }
-                    if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                        return true to "Tapped \"$targetText\""
-                    }
-                    // Fallback to tapping the center of the node's screen bounds
-                    val rect = Rect()
-                    node.getBoundsInScreen(rect)
-                    if (!rect.isEmpty) {
-                        val dispatched = dispatchTapGesture(rect.exactCenterX(), rect.exactCenterY())
-                        if (dispatched) return true to "Tapped \"$targetText\" at (${rect.centerX()}, ${rect.centerY()})"
-                    }
+    private fun targetRoots(): List<AccessibilityNodeInfo> {
+        val candidates = windows
+            .filter {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION ||
+                    (it.type == AccessibilityWindowInfo.TYPE_SYSTEM && (it.isActive || it.isFocused))
+            }
+            .mapNotNull { w -> w.root?.let { w to it } }
+            .filter { (_, root) -> root.packageName != packageName }
+            .sortedByDescending { (w, _) -> w.layer }
+        val main = candidates.firstOrNull { (w, _) -> w.isFocused } ?: candidates.firstOrNull() ?: return emptyList()
+
+        // Add other apps only in split screen. Anything overlapping the main window is hidden behind it.
+        val mainBounds = Rect().also(main.first::getBoundsInScreen)
+        val besides = candidates.filter { (w, _) ->
+            w != main.first && !Rect.intersects(Rect().also(w::getBoundsInScreen), mainBounds)
+        }
+        return listOf(main.second) + besides.map { it.second }
+    }
+
+    private fun collect(
+        node: AccessibilityNodeInfo,
+        screen: Rect,
+        labelledByParent: Boolean,
+        depth: Int,
+        elements: MutableList<ScreenElement>,
+        nodes: MutableMap<Int, AccessibilityNodeInfo>
+    ) {
+        if (elements.size >= MAX_ELEMENTS || depth > MAX_DEPTH || !node.isVisibleToUser) return
+
+        val actionable = isActionable(node)
+        val own = ownLabel(node)
+        // A row like "Mother / See you at 6" is one button, not a button plus two loose texts.
+        // A whole tappable page has too much text for one label, so its contents are listed one by one.
+        val merged = if (actionable && own.isEmpty()) childText(node) else null
+        val label = if (actionable && own.isEmpty()) merged.orEmpty().ifEmpty { idLabel(node) } else own
+
+        if (actionable || (own.isNotEmpty() && !labelledByParent)) {
+            val bounds = Rect().also(node::getBoundsInScreen)
+            if (bounds.intersect(screen) && !bounds.isEmpty) {
+                val id = elements.size + 1
+                elements.add(
+                    ScreenElement(
+                        id, kindOf(node), label.take(MAX_LABEL),
+                        bounds.left, bounds.top, bounds.right, bounds.bottom, stateOf(node)
+                    )
+                )
+                nodes[id] = node
+            }
+        }
+
+        val childrenLabelled = if (actionable) merged != null else labelledByParent
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { collect(it, screen, childrenLabelled, depth + 1, elements, nodes) }
+        }
+    }
+
+    private fun isActionable(node: AccessibilityNodeInfo) =
+        node.isClickable || node.isLongClickable || node.isEditable || node.isCheckable
+
+    private fun ownLabel(node: AccessibilityNodeInfo): String {
+        if (node.isPassword) return "password"
+        return listOf(node.text, node.contentDescription, node.hintText)
+            .firstOrNull { !it.isNullOrBlank() }
+            ?.toString()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+    }
+
+    /** The text inside a button or row, or null if there is too much of it to be a label. */
+    private fun childText(node: AccessibilityNodeInfo): String? {
+        val parts = mutableListOf<String>()
+        fun visit(n: AccessibilityNodeInfo, depth: Int) {
+            for (i in 0 until n.childCount) {
+                if (parts.size > 5 || depth > 12) return
+                val child = n.getChild(i) ?: continue
+                if (!child.isVisibleToUser || isActionable(child)) continue
+                ownLabel(child).takeIf { it.isNotEmpty() }?.let(parts::add)
+                visit(child, depth + 1)
+            }
+        }
+        visit(node, 0)
+        return parts.joinToString(" / ").takeIf { parts.size <= 5 && it.length <= MAX_LABEL }
+    }
+
+    /** Icon buttons often have no text, but their internal name ("btn_send") says what they do. */
+    private fun idLabel(node: AccessibilityNodeInfo): String =
+        node.viewIdResourceName?.substringAfterLast('/')?.replace('_', ' ')?.trim().orEmpty()
+
+    private fun kindOf(node: AccessibilityNodeInfo): String {
+        val cls = node.className?.toString().orEmpty()
+        return when {
+            node.isEditable -> "input"
+            node.isCheckable -> if (cls.endsWith("Switch")) "switch" else "checkbox"
+            node.isClickable || node.isLongClickable -> "button"
+            else -> "text"
+        }
+    }
+
+    private fun stateOf(node: AccessibilityNodeInfo): List<String> = buildList {
+        if (node.isCheckable) add(if (node.isChecked) "on" else "off")
+        if (node.isSelected) add("selected")
+        if (node.isFocused && node.isEditable) add("focused")
+        if (!node.isEnabled) add("disabled")
+    }
+
+    /** Waits for the app to stop redrawing, so Jarvis doesn't read a half-loaded screen. */
+    suspend fun awaitSettled(maxWaitMs: Long = 2_500L) {
+        delay(300L)
+        withTimeoutOrNull(maxWaitMs) {
+            while (SystemClock.uptimeMillis() - lastChangeMs < QUIET_MS) delay(60L)
+        }
+    }
+
+    /** A picture of the screen for apps with no readable elements. Needs Android 11. */
+    suspend fun takePicture(): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return withTimeoutOrNull(4_000L) { captureBitmap() }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun captureBitmap(): Bitmap? =
+        suspendCancellableCoroutine { cont ->
+            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    val buffer = screenshot.hardwareBuffer
+                    val copy = runCatching {
+                        Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                            ?.copy(Bitmap.Config.ARGB_8888, false)
+                    }.getOrNull()
+                    buffer.close()
+                    if (cont.isActive) cont.resume(copy)
                 }
-            }
-            if (x == null || y == null) {
-                return false to "Could not find UI element matching \"$targetText\". Call read_screen_ui first to see visible labels and coordinates."
-            }
+
+                override fun onFailure(errorCode: Int) {
+                    if (cont.isActive) cont.resume(null)
+                }
+            })
         }
 
-        if (x != null && y != null) {
-            val ok = dispatchTapGesture(x, y)
-            return if (ok) {
-                true to "Tapped screen at (${x.toInt()}, ${y.toInt()})"
-            } else {
-                false to "Failed to dispatch tap gesture at (${x.toInt()}, ${y.toInt()})."
-            }
-        }
+    // Acting
 
-        return false to "Provide either target_text or (x, y) coordinates to tap."
+    /** Presses the element itself when the app allows it, otherwise touches the middle of it. */
+    suspend fun press(node: AccessibilityNodeInfo, element: ScreenElement, long: Boolean): Boolean {
+        val action = if (long) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
+        var target: AccessibilityNodeInfo? = node
+        while (target != null && !(if (long) target.isLongClickable else target.isClickable)) target = target.parent
+        if (target != null && target.performAction(action)) return true
+        return touch(element.centerX.toFloat(), element.centerY.toFloat(), long)
     }
 
-    fun typeIntoField(text: String, fieldHint: String?): Pair<Boolean, String> {
-        val root = rootInActiveWindow ?: return false to "No active window available."
+    suspend fun touch(x: Float, y: Float, long: Boolean): Boolean =
+        gesture(Path().apply { moveTo(x, y) }, if (long) 700L else 65L)
 
-        val targetNode: AccessibilityNodeInfo? = when {
-            !fieldHint.isNullOrBlank() -> findEditableNode(root, fieldHint.trim())
-            else -> root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                ?: findEditableNode(root, null)
+    suspend fun swipe(direction: String): Boolean {
+        val b = screenBounds()
+        val cx = b.exactCenterX()
+        val cy = b.exactCenterY()
+        val dx = b.width() * 0.35f
+        val dy = b.height() * 0.28f
+        val path = Path()
+        when (direction) {
+            "down" -> { path.moveTo(cx, cy + dy); path.lineTo(cx, cy - dy) }
+            "up" -> { path.moveTo(cx, cy - dy); path.lineTo(cx, cy + dy) }
+            "left" -> { path.moveTo(cx + dx, cy); path.lineTo(cx - dx, cy) }
+            "right" -> { path.moveTo(cx - dx, cy); path.lineTo(cx + dx, cy) }
+            else -> return false
         }
-
-        if (targetNode == null) {
-            return false to "Could not find an editable text field on screen."
-        }
-
-        targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        }
-        val ok = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        return if (ok) {
-            true to "Typed text into screen field"
-        } else {
-            false to "Found input field, but the app rejected ACTION_SET_TEXT."
-        }
+        return gesture(path, 350L)
     }
 
-    fun scrollScreen(direction: String): Pair<Boolean, String> {
-        val metrics = resources.displayMetrics
-        val cx = metrics.widthPixels * 0.5f
-        val cy = metrics.heightPixels * 0.5f
-        val dx = metrics.widthPixels * 0.35f
-        val dy = metrics.heightPixels * 0.32f
-
-        val (startX, startY, endX, endY) = when (direction.lowercase()) {
-            "down" -> listOf(cx, cy + dy, cx, cy - dy)
-            "up" -> listOf(cx, cy - dy, cx, cy + dy)
-            "left" -> listOf(cx + dx, cy, cx - dx, cy)
-            "right" -> listOf(cx - dx, cy, cx + dx, cy)
-            else -> return false to "Invalid scroll direction '$direction'. Use 'down', 'up', 'left', or 'right'."
-        }
-
-        val path = Path().apply {
-            moveTo(startX, startY)
-            lineTo(endX, endY)
-        }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 280L))
+    private suspend fun gesture(path: Path, durationMs: Long): Boolean {
+        val description = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
             .build()
+        // Let the touch pass through the bubble, or Jarvis could press its own Stop button.
+        return try {
+            withContext(Dispatchers.Main) { bubble?.setTouchable(false) }
+            delay(80L)
+            withTimeoutOrNull(durationMs + 3_000L) {
+                suspendCancellableCoroutine { cont ->
+                    val callback = object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
 
-        val ok = dispatchGesture(gesture, null, null)
-        return if (ok) {
-            true to "Scrolled $direction"
-        } else {
-            false to "Failed to perform scroll gesture."
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    }
+                    if (!dispatchGesture(description, callback, null) && cont.isActive) cont.resume(false)
+                }
+            } ?: false
+        } finally {
+            scope.launch { bubble?.setTouchable(true) }
         }
     }
 
-    fun pressSystemAction(actionName: String): Pair<Boolean, String> {
-        val globalAction = when (actionName.lowercase()) {
+    fun focusedInput(): AccessibilityNodeInfo? =
+        targetRoots().firstNotNullOfOrNull { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }?.takeIf { it.isEditable }
+
+    fun setText(node: AccessibilityNodeInfo, text: String): Boolean {
+        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        })
+    }
+
+    /** Presses the keyboard's Enter / Search / Go key. Needs Android 11. */
+    fun pressEnter(node: AccessibilityNodeInfo): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+
+    fun systemAction(name: String): Boolean {
+        val action = when (name) {
             "back" -> GLOBAL_ACTION_BACK
             "home" -> GLOBAL_ACTION_HOME
             "recents", "overview" -> GLOBAL_ACTION_RECENTS
             "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
             "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
-            "screenshot" -> GLOBAL_ACTION_TAKE_SCREENSHOT
-            else -> return false to "Unknown system action '$actionName'. Use back, home, recents, notifications, quick_settings, or screenshot."
+            "screenshot" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) GLOBAL_ACTION_TAKE_SCREENSHOT else return false
+            else -> return false
         }
-        val ok = performGlobalAction(globalAction)
-        return if (ok) {
-            true to "Pressed $actionName"
-        } else {
-            false to "System rejected action '$actionName'."
-        }
+        return performGlobalAction(action)
     }
 
-    private fun dispatchTapGesture(x: Float, y: Float): Boolean {
-        val path = Path().apply { moveTo(x, y) }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 65L))
-            .build()
-        return dispatchGesture(gesture, null, null)
-    }
-
-    private fun collectInteractiveNodes(
-        node: AccessibilityNodeInfo,
-        out: JSONArray,
-        maxNodes: Int
-    ) {
-        if (out.length() >= maxNodes) return
-
-        val text = node.text?.toString()?.trim().orEmpty()
-        val desc = node.contentDescription?.toString()?.trim().orEmpty()
-        val hint = node.hintText?.toString()?.trim().orEmpty()
-        val interesting = node.isClickable || node.isEditable || node.isCheckable ||
-            text.isNotBlank() || desc.isNotBlank()
-
-        if (interesting && node.isVisibleToUser) {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-            if (!rect.isEmpty) {
-                val obj = JSONObject()
-                    .put("center_x", rect.centerX())
-                    .put("center_y", rect.centerY())
-                    .put("clickable", node.isClickable)
-                    .put("editable", node.isEditable)
-                if (text.isNotBlank()) obj.put("text", text.take(80))
-                if (desc.isNotBlank()) obj.put("desc", desc.take(80))
-                if (hint.isNotBlank()) obj.put("hint", hint.take(60))
-                out.put(obj)
-            }
+    fun screenBounds(): Rect {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
         }
-
-        for (i in 0 until node.childCount) {
-            if (out.length() >= maxNodes) break
-            val child = node.getChild(i) ?: continue
-            collectInteractiveNodes(child, out, maxNodes)
-        }
-    }
-
-    private fun findNodeByText(root: AccessibilityNodeInfo, query: String): AccessibilityNodeInfo? {
-        val lower = query.lowercase()
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        var partialMatch: AccessibilityNodeInfo? = null
-
-        while (queue.isNotEmpty()) {
-            val node = queue.removeFirst()
-            if (node.isVisibleToUser) {
-                val text = node.text?.toString()?.trim().orEmpty().lowercase()
-                val desc = node.contentDescription?.toString()?.trim().orEmpty().lowercase()
-                if (text == lower || desc == lower) {
-                    return node
-                }
-                if (partialMatch == null && (text.contains(lower) || desc.contains(lower))) {
-                    partialMatch = node
-                }
-            }
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
-            }
-        }
-        return partialMatch
-    }
-
-    private fun findEditableNode(root: AccessibilityNodeInfo, hintQuery: String?): AccessibilityNodeInfo? {
-        val lower = hintQuery?.lowercase()
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        var fallbackEditable: AccessibilityNodeInfo? = null
-
-        while (queue.isNotEmpty()) {
-            val node = queue.removeFirst()
-            if (node.isVisibleToUser && node.isEditable) {
-                if (lower == null) return node
-                val combined = listOfNotNull(
-                    node.hintText?.toString(),
-                    node.text?.toString(),
-                    node.contentDescription?.toString()
-                ).joinToString(" ").lowercase()
-                if (combined.contains(lower)) return node
-                if (fallbackEditable == null) fallbackEditable = node
-            }
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
-            }
-        }
-        return fallbackEditable
+        val size = android.graphics.Point()
+        @Suppress("DEPRECATION")
+        getSystemService(WindowManager::class.java).defaultDisplay.getRealSize(size)
+        return Rect(0, 0, size.x, size.y)
     }
 
     companion object {
+        private const val MAX_ELEMENTS = 120
+        private const val MAX_DEPTH = 60
+        private const val MAX_LABEL = 120
+        private const val QUIET_MS = 350L
+
         @Volatile
         var instance: JarvisAccessibilityService? = null
             private set

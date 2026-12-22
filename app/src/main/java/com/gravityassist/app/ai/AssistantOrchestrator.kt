@@ -3,8 +3,6 @@ package com.gravityassist.app.ai
 import com.gravityassist.app.data.AssistantSettings
 import com.gravityassist.app.data.ToolExecutionBadge
 import com.gravityassist.app.tools.PhoneToolExecutor
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
 
 data class AssistantTurnResult(
     val replyText: String,
@@ -32,6 +30,7 @@ class AssistantOrchestrator(
     suspend fun handleUserPrompt(
         prompt: String,
         settings: AssistantSettings,
+        systemPrompt: String,
         onStatusUpdate: (String) -> Unit
     ): AssistantTurnResult {
         require(settings.apiKey.isNotBlank()) {
@@ -45,7 +44,6 @@ class AssistantOrchestrator(
             includeAntigravityCodeExecution = mode.isAntigravityAgent,
             mcpServers = enabledMcpServers
         )
-        val systemPrompt = buildSystemInstruction(settings.customInstructions)
 
         onStatusUpdate(
             if (mode.isAntigravityAgent) "Thinking with Antigravity Agent..." else "Thinking..."
@@ -103,7 +101,7 @@ class AssistantOrchestrator(
                 )
             }
 
-            onStatusUpdate("Finishing up...")
+            onStatusUpdate("Thinking...")
             response = client.submitToolResults(
                 apiKey = settings.apiKey,
                 mode = mode,
@@ -130,12 +128,17 @@ class AssistantOrchestrator(
             }
         }
 
+        val ranOutOfSteps = response.pendingFunctionCalls.isNotEmpty()
+        if (ranOutOfSteps) resetSession() // The unanswered tool call would make the next message fail.
+
         if (response.status == "failed" && !response.errorMessage.isNullOrBlank()) {
             throw IllegalStateException(response.errorMessage)
         }
 
         val finalReply = response.outputText.ifBlank {
-            if (collectedBadges.isNotEmpty()) {
+            if (ranOutOfSteps) {
+                "I stopped before finishing because this was taking too many steps."
+            } else if (collectedBadges.isNotEmpty()) {
                 collectedBadges.joinToString(". ") { it.summary }
             } else {
                 "Done."
@@ -150,26 +153,7 @@ class AssistantOrchestrator(
         )
     }
 
-    private fun buildSystemInstruction(customInstructions: String): String {
-        val now = ZonedDateTime.now().format(DateTimeFormatter.RFC_1123_DATE_TIME)
-        return buildString {
-            appendLine("You are Jarvis, a supercharged Android phone assistant replacing Google Assistant.")
-            appendLine("Current device time: $now.")
-            appendLine("Guidelines:")
-            appendLine("- Be concise, conversational, and direct (responses may be read aloud via Text-to-Speech).")
-            appendLine("- When the user asks to perform an action on their phone (directions/navigation, alarms, timers, calendar events, calls, SMS, emails, opening apps, searching, media, settings, clipboard), call the appropriate phone tool immediately instead of just explaining how.")
-            appendLine("- You can chain multiple tool calls in one request (for example: check device context or list installed apps, then open the app or set an alarm).")
-            appendLine("- For tasks without a dedicated tool, you can use launch_android_intent if an Android Intent can accomplish it.")
-            appendLine("- Keep final spoken summaries under 2-3 sentences unless the user explicitly asks for a detailed answer.")
-            if (customInstructions.isNotBlank()) {
-                appendLine()
-                appendLine("User custom instructions:")
-                appendLine(customInstructions.trim())
-            }
-        }
-    }
-
     companion object {
-        private const val MAX_TOOL_ROUNDS = 8
+        private const val MAX_TOOL_ROUNDS = 30
     }
 }

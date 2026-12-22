@@ -433,6 +433,24 @@ fun SettingsSheet(
                 }
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Save conversation history", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "Kept on this phone. Recent parts are sent to Gemini so Jarvis has context.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted
+                    )
+                }
+                Switch(
+                    checked = settings.saveHistory,
+                    onCheckedChange = { checked -> onUpdateSettings { it.copy(saveHistory = checked) } }
+                )
+            }
+
             HorizontalDivider(color = SurfaceElevated)
 
             // Custom instructions
@@ -452,6 +470,8 @@ fun SettingsSheet(
                     shape = RoundedCornerShape(14.dp)
                 )
             }
+
+            ContactsAccessButton()
 
             // Accessibility Screen Touch Control button
             val accessibilityEnabled by com.gravityassist.app.assistant.JarvisAccessibilityService.isEnabled.collectAsState()
@@ -504,5 +524,43 @@ fun SettingsSheet(
 
             Spacer(Modifier.height(24.dp))
         }
+    }
+}
+
+@Composable
+private fun ContactsAccessButton() {
+    val context = LocalContext.current
+    fun isGranted() = androidx.core.content.ContextCompat.checkSelfPermission(
+        context,
+        android.Manifest.permission.READ_CONTACTS
+    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    var granted by remember { mutableStateOf(isGranted()) }
+    val request = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { allowed ->
+        granted = allowed
+        if (!allowed) {
+            // After two refusals Android stops showing the prompt, so go to the page that can fix it.
+            context.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+            )
+        }
+    }
+    OutlinedButton(
+        onClick = { if (isGranted()) granted = true else request.launch(android.Manifest.permission.READ_CONTACTS) },
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.CheckCircle,
+            contentDescription = null,
+            tint = if (granted) com.gravityassist.app.ui.theme.MintSuccess else TextMuted
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = if (granted) "Contacts Access Allowed" else "Allow Contacts Access",
+            fontWeight = FontWeight.SemiBold
+        )
     }
 }

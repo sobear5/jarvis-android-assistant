@@ -47,6 +47,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -90,6 +94,8 @@ fun AssistantScreen(
     val uiState by viewModel.uiState.collectAsState()
     val settings by viewModel.settings.collectAsState()
     val listState = rememberLazyListState()
+    var showMemory by remember { mutableStateOf(false) }
+    if (showMemory) MemorySheet(memory = viewModel.memory, onDismiss = { showMemory = false })
 
     LaunchedEffect(uiState.messages.size) {
         if (uiState.messages.isNotEmpty()) {
@@ -183,6 +189,10 @@ fun AssistantScreen(
                         tint = ElectricBlue
                     )
                 }
+            }
+
+            IconButton(onClick = { showMemory = true }) {
+                Icon(Icons.Rounded.History, contentDescription = "Memory and history", tint = TextPrimary)
             }
 
             IconButton(onClick = { viewModel.startNewChat() }) {

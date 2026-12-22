@@ -5,7 +5,9 @@ import com.gravityassist.app.ai.PhoneToolDefinitions
 import com.gravityassist.app.data.ToolExecutionBadge
 import com.gravityassist.app.tools.PhoneToolExecutor
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -15,9 +17,9 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class LiveConnectionState {
     DISCONNECTED,
@@ -39,7 +41,7 @@ interface GeminiLiveCallbacks {
 
 /**
  * Bidirectional WebSocket client for Gemini 4 Live (`models/gemini-4-live`) over `v1beta`.
- * Supports real-time voice audio, live screen JPEG frames, Google Search, and async phone tools.
+ * Supports real-time voice audio, live screen JPEG frames, Google Search, and phone tools.
  */
 class GeminiLiveClient(
     private val toolExecutor: PhoneToolExecutor,
@@ -51,14 +53,21 @@ class GeminiLiveClient(
         .build()
 ) {
 
+    @Volatile
     private var webSocket: WebSocket? = null
     @Volatile
     private var setupComplete: Boolean = false
 
+    /** Lets a dropped connection pick up the same conversation instead of starting over. */
+    @Volatile
+    private var resumeHandle: String? = null
+    private val reconnectAttempts = AtomicInteger(0)
+    private val runningTools = ConcurrentHashMap<String, Job>()
+
     fun connect(
         apiKey: String,
         voiceName: String,
-        customInstructions: String,
+        systemInstruction: String,
         callbacks: GeminiLiveCallbacks
     ) {
         disconnect()
@@ -67,53 +76,77 @@ class GeminiLiveClient(
             callbacks.onError("Please add your Gemini API key in Settings.")
             return
         }
-
         callbacks.onStateChanged(LiveConnectionState.CONNECTING, "Connecting to Gemini 4 Live...")
+        openSocket(apiKey, voiceName, systemInstruction, callbacks)
+    }
+
+    private fun openSocket(
+        apiKey: String,
+        voiceName: String,
+        systemInstruction: String,
+        callbacks: GeminiLiveCallbacks
+    ) {
         val url = "wss://generativelanguage.googleapis.com/ws/" +
             "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
 
-        val request = Request.Builder().url(url).build()
+        // Returns false when the drop can't be recovered and the session is really over.
+        fun reconnect(): Boolean {
+            if (resumeHandle == null || reconnectAttempts.incrementAndGet() > MAX_RECONNECTS) return false
+            callbacks.onStateChanged(LiveConnectionState.CONNECTING, "Reconnecting...")
+            openSocket(apiKey, voiceName, systemInstruction, callbacks)
+            return true
+        }
 
-        webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+        webSocket = httpClient.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+            // A socket that has been replaced or closed on purpose must not affect the current session.
+            private fun isStale(ws: WebSocket) = ws !== webSocket
+
             override fun onOpen(ws: WebSocket, response: Response) {
-                val setupPayload = buildSetupMessage(
-                    voiceName = voiceName,
-                    systemInstruction = buildLiveSystemInstruction(customInstructions)
-                )
-                ws.send(setupPayload.toString())
+                ws.send(buildSetupMessage(voiceName, systemInstruction, resumeHandle).toString())
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
-                handleServerJson(ws, text, callbacks)
+                if (!isStale(ws)) handleServerJson(ws, text, callbacks)
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                handleServerJson(ws, bytes.utf8(), callbacks)
+                if (!isStale(ws)) handleServerJson(ws, bytes.utf8(), callbacks)
             }
 
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
-                setupComplete = false
-                ws.close(code, reason)
+                ws.close(1000, null)
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                if (isStale(ws)) return
                 setupComplete = false
+                cancelTools()
+                if (reconnect()) return
+                webSocket = null
                 if (code != 1000 && reason.isNotBlank()) {
-                    callbacks.onStateChanged(LiveConnectionState.DISCONNECTED, "Disconnected ($code): $reason")
+                    callbacks.onError("Disconnected ($code): $reason")
                 } else {
                     callbacks.onStateChanged(LiveConnectionState.DISCONNECTED, "Session ended")
                 }
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (isStale(ws)) return
                 setupComplete = false
-                val msg = response?.body?.string()?.take(200)
+                cancelTools()
+                if (reconnect()) return
+                webSocket = null
+                val msg = response?.body?.string()?.take(200)?.ifBlank { null }
                     ?: t.message
                     ?: "Live connection failed"
-                callbacks.onStateChanged(LiveConnectionState.ERROR, msg)
                 callbacks.onError(msg)
             }
         })
+    }
+
+    private fun cancelTools() {
+        runningTools.values.forEach { it.cancel() }
+        runningTools.clear()
     }
 
     fun sendAudioChunk(pcm16k: ByteArray) {
@@ -157,8 +190,12 @@ class GeminiLiveClient(
 
     fun disconnect() {
         setupComplete = false
-        runCatching { webSocket?.close(1000, "User ended session") }
+        cancelTools()
+        resumeHandle = null
+        reconnectAttempts.set(0)
+        val socket = webSocket
         webSocket = null
+        runCatching { socket?.close(1000, "User ended session") }
     }
 
     private fun handleServerJson(ws: WebSocket, raw: String, callbacks: GeminiLiveCallbacks) {
@@ -170,10 +207,21 @@ class GeminiLiveClient(
             return
         }
 
-        // Handle server-requested async phone tool calls
+        json.optJSONObject("sessionResumptionUpdate")?.let { update ->
+            val handle = update.optString("newHandle", "")
+            if (update.optBoolean("resumable", false) && handle.isNotBlank()) resumeHandle = handle
+        }
+
+        // The user talked over Jarvis, so whatever it was about to do is off.
+        json.optJSONObject("toolCallCancellation")?.optJSONArray("ids")?.let { ids ->
+            for (i in 0 until ids.length()) runningTools.remove(ids.optString(i))?.cancel()
+        }
+
+        // Handle server-requested phone tool calls
         json.optJSONObject("toolCall")?.let { toolCall ->
             val calls = toolCall.optJSONArray("functionCalls") ?: return@let
-            scope.launch(Dispatchers.IO) {
+            val ids = (0 until calls.length()).mapNotNull { calls.optJSONObject(it)?.optString("id")?.ifBlank { null } }
+            val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 val responsesArray = JSONArray()
                 for (i in 0 until calls.length()) {
                     val call = calls.optJSONObject(i) ?: continue
@@ -205,10 +253,14 @@ class GeminiLiveClient(
                     ws.send(toolResp.toString())
                 }
             }
+            ids.forEach { runningTools[it] = job }
+            job.invokeOnCompletion { ids.forEach { id -> runningTools.remove(id, job) } }
+            job.start()
         }
 
         // Handle server content (audio chunks, transcripts, barge-in interruptions)
         json.optJSONObject("serverContent")?.let { content ->
+            reconnectAttempts.set(0)
             if (content.optBoolean("interrupted", false)) {
                 callbacks.onInterrupted()
             }
@@ -244,6 +296,7 @@ class GeminiLiveClient(
 
     companion object {
         const val LIVE_MODEL = "models/gemini-4-live"
+        private const val MAX_RECONNECTS = 3
 
         val PRESET_VOICES = listOf(
             "Aoede" to "Warm, natural, expressive",
@@ -258,7 +311,8 @@ class GeminiLiveClient(
 
         fun buildSetupMessage(
             voiceName: String,
-            systemInstruction: String
+            systemInstruction: String,
+            resumeHandle: String? = null
         ): JSONObject {
             val generationConfig = JSONObject()
                 .put("responseModalities", JSONArray().put("AUDIO"))
@@ -296,25 +350,14 @@ class GeminiLiveClient(
                 .put("outputAudioTranscription", JSONObject())
                 .put("proactivity", JSONObject().put("proactiveVideo", true))
                 .put("tools", tools)
+                // Without compression, sessions that share the screen are cut off after a few minutes.
+                .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
+                .put(
+                    "sessionResumption",
+                    JSONObject().apply { if (resumeHandle != null) put("handle", resumeHandle) }
+                )
 
             return JSONObject().put("setup", setup)
-        }
-
-        private fun buildLiveSystemInstruction(customInstructions: String): String {
-            val now = ZonedDateTime.now().format(DateTimeFormatter.RFC_1123_DATE_TIME)
-            return buildString {
-                appendLine("You are Jarvis, a real-time voice and screen Android assistant replacing Google Assistant.")
-                appendLine("Current device time: $now.")
-                appendLine("You can see the user's phone screen whenever screenshots or live screen frames are shared with you.")
-                appendLine("Speak naturally, warmly, concisely, and conversationally — like a sharp, helpful human assistant.")
-                appendLine("When the user asks you to do something on their phone (navigate in Maps, set alarms/timers, open apps, call, text, email, calendar, settings, web search, play media, or launch Android intents), call the appropriate tool immediately.")
-                appendLine("If the user references something visible on their screen (e.g., 'navigate here', 'reply to this', 'what is this?'), use the shared screen image to answer or act right away.")
-                if (customInstructions.isNotBlank()) {
-                    appendLine()
-                    appendLine("User custom instructions:")
-                    appendLine(customInstructions.trim())
-                }
-            }
         }
     }
 }

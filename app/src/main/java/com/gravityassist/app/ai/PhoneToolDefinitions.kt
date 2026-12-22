@@ -37,6 +37,8 @@ object PhoneToolDefinitions {
 
     /**
      * Formats all phone tools for Gemini 4 Live (`BidiGenerateContent` `tools[].functionDeclarations`).
+     * BLOCKING makes the model wait for each result. Its default is to carry on without it, which
+     * breaks multi-step screen control. BLOCKING is only allowed while `thinking_level` is unset.
      */
     fun buildLiveFunctionDeclarations(): JSONArray {
         val declarations = JSONArray()
@@ -45,7 +47,7 @@ object PhoneToolDefinitions {
                 .put("name", fn.getString("name"))
                 .put("description", fn.getString("description"))
                 .put("parameters", fn.getJSONObject("parameters"))
-                .put("behavior", "NON_BLOCKING")
+                .put("behavior", "BLOCKING")
             declarations.put(decl)
         }
         return declarations
@@ -106,21 +108,23 @@ object PhoneToolDefinitions {
         ),
         functionTool(
             name = "make_phone_call",
-            description = "Dial or place a phone call to a phone number.",
+            description = "Call someone. Give either the contact as the user said it (e.g. 'mom') or a phone number.",
             properties = mapOf(
-                "phone_number" to prop("string", "Phone number to call (digits, +, or standard formatting)."),
+                "contact" to prop("string", "Who to call, in the user's own words (e.g. 'mom', 'Dr. Patel')."),
+                "phone_number" to prop("string", "Phone number, only if the user gave one."),
                 "place_immediately" to prop("boolean", "If true and CALL_PHONE permission is granted, place the call immediately; otherwise open the dialer pre-filled. Default false.")
             ),
-            required = listOf("phone_number")
+            required = emptyList()
         ),
         functionTool(
             name = "draft_sms",
-            description = "Open the SMS messaging app with a pre-filled recipient phone number and message body.",
+            description = "Open the messaging app with a text ready to send. Give either the contact as the user said it or a phone number.",
             properties = mapOf(
-                "phone_number" to prop("string", "Recipient phone number."),
+                "contact" to prop("string", "Who to text, in the user's own words (e.g. 'mom')."),
+                "phone_number" to prop("string", "Phone number, only if the user gave one."),
                 "message" to prop("string", "Text message body to pre-fill.")
             ),
-            required = listOf("phone_number", "message")
+            required = listOf("message")
         ),
         functionTool(
             name = "draft_email",
@@ -212,44 +216,93 @@ object PhoneToolDefinitions {
         ),
         functionTool(
             name = "read_screen_ui",
-            description = "Read the visible UI elements (buttons, text labels, inputs, and their center_x/center_y coordinates) on the currently open app screen.",
+            description = "List what is on screen in the app in front: numbered buttons, inputs and text.",
+            properties = emptyMap(),
+            required = emptyList()
+        ),
+        functionTool(
+            name = "look_at_screen",
+            description = "Take a picture of the screen. Use when read_screen_ui is missing what you need, such as games, maps, photos or unlabelled icons. Live voice mode only.",
             properties = emptyMap(),
             required = emptyList()
         ),
         functionTool(
             name = "tap_screen",
-            description = "Tap a button or UI element on the phone screen by its visible text/description OR by exact pixel coordinates (x, y).",
+            description = "Tap something and get the updated screen back. Prefer element. Use x and y only for things not in the list.",
             properties = mapOf(
-                "target_text" to prop("string", "Visible text or content description of the button to tap (e.g., 'Send', 'Play', 'Confirm')."),
-                "x" to prop("integer", "Optional screen X coordinate in pixels (from read_screen_ui)."),
-                "y" to prop("integer", "Optional screen Y coordinate in pixels (from read_screen_ui).")
+                "element" to prop("integer", "Element number from the newest screen list."),
+                "target_text" to prop("string", "Visible text of the thing to tap, if you have no element number."),
+                "x" to prop("integer", "Horizontal position from 0 (left) to 1000 (right). Not pixels."),
+                "y" to prop("integer", "Vertical position from 0 (top) to 1000 (bottom). Not pixels."),
+                "description" to prop("string", "What you are tapping. Required with x and y."),
+                "long_press" to prop("boolean", "Press and hold instead of tapping."),
+                "user_confirmed" to prop("boolean", "True only after the user said yes to this exact action.")
             ),
             required = emptyList()
         ),
         functionTool(
             name = "type_into_screen",
-            description = "Type text into the focused text box or a specific labeled input field on the current screen.",
+            description = "Replace the contents of a text box and get the updated screen back. Without element, uses the active text box.",
             properties = mapOf(
-                "text" to prop("string", "The text to type into the field."),
-                "field_hint" to prop("string", "Optional label/hint of the input box (e.g., 'Search', 'Message', 'To').")
+                "text" to prop("string", "The text to type."),
+                "element" to prop("integer", "Element number of the input from the newest screen list."),
+                "target_text" to prop("string", "Label or hint of the input, if you have no element number."),
+                "submit" to prop("boolean", "Press Enter or Search on the keyboard afterwards."),
+                "user_confirmed" to prop("boolean", "True only after the user said yes to this exact action.")
             ),
             required = listOf("text")
         ),
         functionTool(
             name = "scroll_screen",
-            description = "Scroll or swipe the current app screen in a direction.",
+            description = "Scroll or swipe and get the updated screen back.",
             properties = mapOf(
-                "direction" to prop("string", "Direction to scroll: 'down', 'up', 'left', or 'right'.")
+                "direction" to prop("string", "'down' shows what is further down the page. Also 'up', 'left' (next page) or 'right'.")
             ),
             required = listOf("direction")
         ),
         functionTool(
             name = "press_system_action",
-            description = "Perform an Android system navigation action.",
+            description = "Press an Android system button and get the updated screen back.",
             properties = mapOf(
                 "action" to prop("string", "One of: 'back', 'home', 'recents', 'notifications', 'quick_settings', 'screenshot'.")
             ),
             required = listOf("action")
+        ),
+        functionTool(
+            name = "find_contact",
+            description = "Look up someone in the user's contacts by whatever the user calls them (e.g. 'mom').",
+            properties = mapOf("name" to prop("string", "The name in the user's own words.")),
+            required = listOf("name")
+        ),
+        functionTool(
+            name = "remember_contact",
+            description = "Remember who the user means by a name, for good. Use after they tell you, e.g. alias 'mom' for contact 'Mother'.",
+            properties = mapOf(
+                "alias" to prop("string", "What the user calls them."),
+                "contact_name" to prop("string", "The full name exactly as saved in contacts.")
+            ),
+            required = listOf("alias", "contact_name")
+        ),
+        functionTool(
+            name = "remember",
+            description = "Save a lasting fact about the user so you know it in every future conversation.",
+            properties = mapOf("fact" to prop("string", "One self-contained sentence, e.g. 'Prefers Spotify for music.'")),
+            required = listOf("fact")
+        ),
+        functionTool(
+            name = "forget",
+            description = "Delete something you remember. Give the memory_id of a fact, or the alias of a person.",
+            properties = mapOf(
+                "memory_id" to prop("integer", "Number in brackets next to the memory."),
+                "alias" to prop("string", "What the user calls a person, to forget who it refers to.")
+            ),
+            required = emptyList()
+        ),
+        functionTool(
+            name = "search_memory",
+            description = "Search saved memories and all past conversations with the user.",
+            properties = mapOf("query" to prop("string", "Key words to look for.")),
+            required = listOf("query")
         )
     )
 

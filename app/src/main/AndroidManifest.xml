@@ -4,6 +4,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
@@ -54,11 +55,14 @@
             </intent-filter>
         </activity>
 
+        <!-- Own task (empty affinity), so opening or closing it never brings the main Jarvis screen
+             in front of the app the user is in. -->
         <!-- Translucent floating Live Voice + Screen Assistant Overlay (power-button hold / "Hey Jarvis") -->
         <activity
             android:name=".ui.AssistantOverlayActivity"
             android:exported="true"
-            android:launchMode="singleTop"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
             android:excludeFromRecents="true"
             android:theme="@style/Theme.GravityAssist.Overlay">
             <intent-filter>
@@ -95,6 +99,12 @@
             android:name=".live.ScreenCaptureService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <!-- Keeps a live conversation running while other apps are open -->
+        <service
+            android:name=".live.LiveSessionService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <!-- Hands-free "Hey Jarvis" wake-word foreground microphone service -->
         <service

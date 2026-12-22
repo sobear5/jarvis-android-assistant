@@ -14,10 +14,10 @@ class GeminiProtocolTest {
     @Test
     fun buildToolsArray_includesAllPhoneToolsAndOptionalCodeExecution() {
         val modelTools = PhoneToolDefinitions.buildToolsArray(includeAntigravityCodeExecution = false)
-        assertEquals(22, modelTools.length())
+        assertEquals(28, modelTools.length())
 
         val agentTools = PhoneToolDefinitions.buildToolsArray(includeAntigravityCodeExecution = true)
-        assertEquals(23, agentTools.length())
+        assertEquals(29, agentTools.length())
         assertEquals("code_execution", agentTools.getJSONObject(0).getString("type"))
     }
 
@@ -121,8 +121,8 @@ class GeminiProtocolTest {
             includeAntigravityCodeExecution = true,
             mcpServers = listOf(enabledServer, disabledServer)
         )
-        // 1 code_execution + 1 enabled mcp_server + 22 phone tools = 24
-        assertEquals(24, tools.length())
+        // 1 code_execution + 1 enabled mcp_server + 28 phone tools = 30
+        assertEquals(30, tools.length())
         val mcpObj = tools.getJSONObject(1)
         assertEquals("mcp_server", mcpObj.getString("type"))
         assertEquals("home_assistant", mcpObj.getString("name"))
@@ -182,7 +182,7 @@ class GeminiProtocolTest {
         val tools = setup.getJSONArray("tools")
         assertEquals(2, tools.length())
         assertTrue(tools.getJSONObject(0).has("googleSearch"))
-        assertEquals(22, tools.getJSONObject(1).getJSONArray("functionDeclarations").length())
+        assertEquals(28, tools.getJSONObject(1).getJSONArray("functionDeclarations").length())
     }
 
     @Test

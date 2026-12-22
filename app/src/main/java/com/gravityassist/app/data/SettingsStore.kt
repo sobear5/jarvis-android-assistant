@@ -22,6 +22,7 @@ class SettingsStore(context: Context) {
         autoSpeakResponses = prefs.getBoolean(KEY_AUTO_SPEAK, true),
         autoListenOnAssistLaunch = prefs.getBoolean(KEY_AUTO_LISTEN, true),
         customInstructions = prefs.getString(KEY_CUSTOM_INSTRUCTIONS, "").orEmpty(),
+        saveHistory = prefs.getBoolean(KEY_SAVE_HISTORY, true),
         mcpServers = parseMcpServers(prefs.getString(KEY_MCP_SERVERS, null))
     )
 
@@ -35,6 +36,7 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_AUTO_SPEAK, next.autoSpeakResponses)
             .putBoolean(KEY_AUTO_LISTEN, next.autoListenOnAssistLaunch)
             .putString(KEY_CUSTOM_INSTRUCTIONS, next.customInstructions)
+            .putBoolean(KEY_SAVE_HISTORY, next.saveHistory)
             .putString(KEY_MCP_SERVERS, serializeMcpServers(next.mcpServers))
             .apply()
         _settings.value = next.copy(apiKey = next.apiKey.trim())
@@ -89,6 +91,7 @@ class SettingsStore(context: Context) {
         private const val KEY_AUTO_SPEAK = "auto_speak"
         private const val KEY_AUTO_LISTEN = "auto_listen_on_assist"
         private const val KEY_CUSTOM_INSTRUCTIONS = "custom_instructions"
+        private const val KEY_SAVE_HISTORY = "save_history"
         private const val KEY_MCP_SERVERS = "mcp_servers_json"
     }
 }
